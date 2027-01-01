@@ -22,16 +22,11 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Configuration – loaded from environment variables (.env)
-# ---------------------------------------------------------------------------
-ABUSEIPDB_KEY = os.getenv("ABUSEIPDB_API_KEY", "")
-VIRUSTOTAL_KEY = os.getenv("VIRUSTOTAL_API_KEY", "")
-
-# ---------------------------------------------------------------------------
 # Static lookup tables  (extend these to fit your org)
 # ---------------------------------------------------------------------------
 
-VIP_USERS = {
+# Defaults; override with the VIP_USERS env var (comma-separated)
+DEFAULT_VIP_USERS = {
     "ceo_jones", "cfo_smith", "cto_white", "admin", "root", "dbadmin",
     "netadmin", "sysadmin", "administrator",
 }
@@ -56,7 +51,8 @@ KNOWN_MALICIOUS_IPS = {
     "198.51.100.22",    # Documentation range
 }
 
-HIGH_RISK_COUNTRIES = {"CN", "RU", "KP", "IR", "NL", "BR"}  # expand as needed
+# Demo default; override with the HIGH_RISK_COUNTRIES env var (comma-separated)
+DEFAULT_HIGH_RISK_COUNTRIES = {"CN", "RU", "KP", "IR", "NL", "BR"}
 
 # Work-hours window (24-h clock, inclusive)
 WORK_HOUR_START = 7
@@ -64,12 +60,23 @@ WORK_HOUR_END   = 19
 
 
 # ---------------------------------------------------------------------------
-# In-memory cache to avoid hammering free API tiers during demo runs.
+# VirusTotal scoring (see _query_virustotal)
+VT_SUSPICIOUS_WEIGHT = 0.5
+VT_DECAY = 0.7
+VT_MAX_SCORE = 90
+
+# In-memory cache of successful lookups only, to avoid hammering free API tiers during demo runs.
 # Keyed by (ip, live) so toggling live lookups doesn't return stale
 # offline scores; entries expire after _CACHE_TTL_SEC.
 # ---------------------------------------------------------------------------
 _ip_cache: dict[tuple, dict] = {}
 _CACHE_TTL_SEC = 3600
+
+
+def _configured(name: str, default: set) -> set:
+    """Comma-separated env var as a set, read at call time."""
+    values = {v.strip() for v in os.getenv(name, "").split(",") if v.strip()}
+    return values or default
 
 
 # ---------------------------------------------------------------------------
@@ -80,6 +87,11 @@ def enrich(df: pd.DataFrame, use_live_api: bool = False) -> pd.DataFrame:
     """
     Main enrichment entry point.  Adds the following columns:
         threat_score    0-100  (higher = more suspicious)
+        threat_status   known_bad | live | heuristic | unknown |
+                        internal | not_checked
+                        "unknown" means a live lookup failed: threat_score is
+                        then 0, which is not a clean verdict — check the
+                        status, not just the score.
         is_vip_user     bool
         asset_criticality 1-10
         is_off_hours    bool
@@ -88,26 +100,28 @@ def enrich(df: pd.DataFrame, use_live_api: bool = False) -> pd.DataFrame:
     """
     df = df.copy()
 
-    # Threat intel
-    df["threat_score"] = df["source_ip"].apply(
-        lambda ip: _get_threat_score(ip, use_live_api)
-    )
+    # Threat intel: one lookup per unique IP per run
+    results = {ip: _lookup_threat(ip, use_live_api) for ip in df["source_ip"].dropna().unique()}
+    found = [results.get(ip, (0, "not_checked")) for ip in df["source_ip"]]
+    df["threat_score"] = [score for score, _ in found]
+    df["threat_status"] = [status for _, status in found]
 
     # VIP flag
-    df["is_vip_user"] = df["user"].str.lower().isin(
-        {u.lower() for u in VIP_USERS}
-    )
+    vips = {u.lower() for u in _configured("VIP_USERS", DEFAULT_VIP_USERS)}
+    df["is_vip_user"] = df["user"].astype(str).str.strip().str.lower().isin(vips)
 
     # Asset criticality (1-10)
+    criticality = {name.lower(): value for name, value in ASSET_CRITICALITY.items()}
     df["asset_criticality"] = df["asset_type"].map(
-        lambda a: ASSET_CRITICALITY.get(a, 3)
+        lambda a: criticality.get(str(a).strip().lower(), 3)
     )
 
     # Time-based anomaly
     df["is_off_hours"] = df["timestamp"].apply(_is_off_hours)
 
     # Geo risk
-    df["is_high_risk_geo"] = df["country"].isin(HIGH_RISK_COUNTRIES)
+    countries = {c.upper() for c in _configured("HIGH_RISK_COUNTRIES", DEFAULT_HIGH_RISK_COUNTRIES)}
+    df["is_high_risk_geo"] = df["country"].astype(str).str.strip().str.upper().isin(countries)
 
     # Compose a human-readable enrichment note per row
     df["enrichment_notes"] = df.apply(_compose_notes, axis=1)
@@ -120,27 +134,52 @@ def enrich(df: pd.DataFrame, use_live_api: bool = False) -> pd.DataFrame:
 # Threat intelligence helpers
 # ---------------------------------------------------------------------------
 
-def _get_threat_score(ip: str, live: bool = False) -> int:
-    """Return a 0-100 threat score for *ip*."""
-    if not ip or pd.isna(ip):
-        return 0
-
-    cache_key = (ip, bool(live))
-    cached = _ip_cache.get(cache_key)
-    if cached and time.time() - cached["ts"] < _CACHE_TTL_SEC:
-        return cached["score"]
+def _lookup_threat(ip, live: bool = False) -> tuple[int, str]:
+    """Return (score 0-100, status) for *ip*. Failed lookups are never cached."""
+    if pd.isna(ip) or not str(ip).strip():
+        return 0, "not_checked"
+    ip = str(ip).strip()
 
     if ip in KNOWN_MALICIOUS_IPS:
-        score = 95
-    elif live and ABUSEIPDB_KEY:
-        score = _query_abuseipdb(ip)
-    elif live and VIRUSTOTAL_KEY:
-        score = _query_virustotal(ip)
-    else:
-        score = _heuristic_score(ip)
+        return 95, "known_bad"
 
-    _ip_cache[cache_key] = {"score": score, "ts": time.time()}
-    return score
+    queries = []
+    if live and is_externally_queryable(ip):
+        if os.getenv("ABUSEIPDB_API_KEY"):
+            queries.append(_query_abuseipdb)
+        if os.getenv("VIRUSTOTAL_API_KEY"):
+            queries.append(_query_virustotal)
+
+    if queries:
+        cached = _ip_cache.get(ip)
+        if cached and time.time() - cached["ts"] < _CACHE_TTL_SEC:
+            return cached["score"], "live"
+        for query in queries:
+            score = query(ip)
+            if score is not None:
+                _ip_cache[ip] = {"score": score, "ts": time.time()}
+                return score, "live"
+        # No verdict: score 0 so no placeholder number drives ranking.
+        # The "unknown" status is what distinguishes this from a clean IP.
+        return 0, "unknown"
+
+    if is_private_ip(ip):
+        return 0, "internal"
+    return _heuristic_score(ip), "heuristic"
+
+
+def is_externally_queryable(ip) -> bool:
+    """
+    True only for public unicast addresses. Private, loopback, link-local,
+    multicast, reserved, shared (CGNAT) and unparseable values are never sent
+    to a third party.
+    """
+    try:
+        addr = ipaddress.ip_address(str(ip).strip())
+    except ValueError:
+        return False
+    addr = getattr(addr, "ipv4_mapped", None) or addr
+    return addr.is_global and not (addr.is_multicast or addr.is_reserved)
 
 
 def is_private_ip(ip) -> bool:
@@ -168,44 +207,52 @@ def _heuristic_score(ip: str) -> int:
     return digest % 60  # 0-59 range so it's plausible, not always critical
 
 
-def _query_abuseipdb(ip: str) -> int:
-    """Call AbuseIPDB v2 API and return the abuseConfidenceScore."""
+def _query_abuseipdb(ip: str) -> Optional[int]:
+    """Return AbuseIPDB's abuseConfidenceScore, or None if there is no verdict."""
     try:
         resp = requests.get(
             "https://api.abuseipdb.com/api/v2/check",
-            headers={"Key": ABUSEIPDB_KEY, "Accept": "application/json"},
+            headers={"Key": os.getenv("ABUSEIPDB_API_KEY", ""), "Accept": "application/json"},
             params={"ipAddress": ip, "maxAgeInDays": 90},
             timeout=5,
         )
         resp.raise_for_status()
-        return resp.json().get("data", {}).get("abuseConfidenceScore", 0)
+        score = resp.json()["data"]["abuseConfidenceScore"]
+        return max(0, min(int(score), 100))
     except Exception as exc:
-        logger.warning("AbuseIPDB query failed for %s: %s", ip, exc)
-        return 0
+        logger.warning("AbuseIPDB lookup failed for %s: %s", ip, exc)
+        return None
 
 
-def _query_virustotal(ip: str) -> int:
+def _query_virustotal(ip: str) -> Optional[int]:
     """
-    Call VirusTotal v3 /ip_addresses/{ip} and return a 0-100 score
-    derived from the ratio of malicious detections.
+    Score VirusTotal v3 detections, or return None if there is no verdict.
+
+    Based on the number of engines that flag the IP, not their share of all
+    engines (most engines report nothing for any given IP):
+
+        n     = malicious + 0.5 * suspicious
+        score = min(90, 100 * (1 - 0.7 ** n))
+
+    Gives 1 detection -> 30, 3 -> 66, 5 -> 83, capped at 90. A single engine
+    stays well below the high-threat threshold (70), which needs 4 or more.
+    The constants are a judgement call, not a calibrated probability.
     """
     try:
         resp = requests.get(
             f"https://www.virustotal.com/api/v3/ip_addresses/{ip}",
-            headers={"x-apikey": VIRUSTOTAL_KEY},
+            headers={"x-apikey": os.getenv("VIRUSTOTAL_API_KEY", "")},
             timeout=5,
         )
         resp.raise_for_status()
-        stats = (resp.json()
-                 .get("data", {})
-                 .get("attributes", {})
-                 .get("last_analysis_stats", {}))
-        malicious  = stats.get("malicious", 0)
-        total      = sum(stats.values()) or 1
-        return int((malicious / total) * 100)
+        stats = resp.json()["data"]["attributes"]["last_analysis_stats"]
+        if not sum(stats.values()):
+            return None
+        hits = stats.get("malicious", 0) + VT_SUSPICIOUS_WEIGHT * stats.get("suspicious", 0)
+        return min(VT_MAX_SCORE, round(100 * (1 - VT_DECAY ** hits)))
     except Exception as exc:
-        logger.warning("VirusTotal query failed for %s: %s", ip, exc)
-        return 0
+        logger.warning("VirusTotal lookup failed for %s: %s", ip, exc)
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -224,7 +271,9 @@ def _compose_notes(row: pd.Series) -> str:
     """Build a plain-English enrichment summary for the log entry."""
     notes = []
 
-    if row.get("threat_score", 0) >= 70:
+    if row.get("threat_status") == "unknown":
+        notes.append("Threat intel UNKNOWN (lookup failed; score 0 is not a clean verdict)")
+    elif row.get("threat_score", 0) >= 70:
         notes.append(f"⚠ HIGH-THREAT IP (score {row['threat_score']})")
     elif row.get("threat_score", 0) >= 30:
         notes.append(f"Suspicious IP (score {row['threat_score']})")

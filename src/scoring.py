@@ -12,11 +12,9 @@ Also computes Z-Score connection frequency anomalies per source IP.
 """
 
 import logging
-from typing import Optional
+import re
 
-import numpy as np
 import pandas as pd
-from scipy import stats as scipy_stats
 
 from .enrichment import is_private_ip
 
@@ -42,6 +40,12 @@ SEVERITY_SCORES = {
     "Critical": 100,
 }
 
+FAILED_LOGIN = re.compile(
+    r"fail(?:ed)?[ _-]*(?:to[ _-]*)?(?:log[ _-]?[io]n|password)"
+    r"|log[io]n[ _-]*fail|authentication[ _-]*fail",
+    re.I,
+)
+
 # ---------------------------------------------------------------------------
 # Rule signatures for known attack patterns
 # ---------------------------------------------------------------------------
@@ -51,7 +55,7 @@ ATTACK_RULES = [
      lambda grp: False),   # evaluated separately at the group level
 
     ("Log Cleared",
-     lambda r: "1102" in str(r.get("event_id", "")) or
+     lambda r: str(r.get("event_id", "")).strip() == "1102" or
                "log cleared" in str(r.get("action", "")).lower()),
 
     ("Off-Hours Critical Asset Access",
@@ -65,7 +69,7 @@ ATTACK_RULES = [
                    for kw in ("group change", "privilege", "escalat"))),
 
     ("Firewall Policy Modified",
-     lambda r: "4719" in str(r.get("event_id", "")) or
+     lambda r: str(r.get("event_id", "")).strip() == "4719" or
                "policy change" in str(r.get("action", "")).lower()),
 
     ("VIP Account from High-Risk Geo",
@@ -195,27 +199,22 @@ def _rule_match_component(row: pd.Series):
 
 def _apply_bruteforce_rule(df: pd.DataFrame) -> pd.DataFrame:
     """
-    Flag source IPs with ≥5 failed login events within the dataset.
-    Adds them to matched_rules and bumps component_rule_match.
+    Where a source IP has ≥5 failed logins in the dataset, tag those failed
+    rows (not its other events). There is no time window.
     """
     brute_label = "Brute Force (≥5 failed logins from same IP)"
-    failed_mask = df["action"].str.lower().str.contains("failed login", na=False)
-    counts = df[failed_mask].groupby("source_ip").size()
-    brute_ips = set(counts[counts >= 5].index)
+    failed = df["action"].astype(str).str.contains(FAILED_LOGIN, na=False)
+    if "event_id" in df.columns:
+        failed |= df["event_id"].astype(str).str.strip() == "4625"
 
-    def _update(row):
-        rules = list(row["matched_rules"])
-        score = row["component_rule_match"]
-        if row["source_ip"] in brute_ips and brute_label not in rules:
-            rules.append(brute_label)
-            score = min(score + 25, 100)
-        return rules, score
+    counts = df[failed].groupby("source_ip").size()
+    tagged = failed & df["source_ip"].isin(counts[counts >= 5].index)
 
-    if brute_ips:
-        results = df.apply(_update, axis=1)
-        df["matched_rules"]       = results.apply(lambda x: x[0])
-        df["component_rule_match"] = results.apply(lambda x: x[1])
-
+    for idx in df.index[tagged]:
+        df.at[idx, "matched_rules"] = df.at[idx, "matched_rules"] + [brute_label]
+    df.loc[tagged, "component_rule_match"] = (
+        df.loc[tagged, "component_rule_match"] + 25
+    ).clip(upper=100)
     return df
 
 

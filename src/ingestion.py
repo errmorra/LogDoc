@@ -9,7 +9,7 @@ import re
 import json
 import logging
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Union
 
 import pandas as pd
@@ -49,6 +49,10 @@ LOG_TYPE_PATTERNS = [
 
 SEVERITY_ORDER = {"Low": 1, "Medium": 2, "High": 3, "Critical": 4}
 
+class LogInputError(ValueError):
+    """The input has no usable records. The message is safe to show to users."""
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -76,8 +80,8 @@ def load_logs(path: Union[str, Path]) -> pd.DataFrame:
         df = _load_csv(path)
 
     if df.empty:
-        raise ValueError(
-            f"No log records could be parsed from {path}. "
+        raise LogInputError(
+            "No log records could be parsed from the file. "
             "Check that the file format matches its extension."
         )
 
@@ -88,7 +92,9 @@ def load_logs(path: Union[str, Path]) -> pd.DataFrame:
 
 def load_logs_from_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     """Accept an already-loaded DataFrame and apply normalisation."""
-    return _normalise(df.copy())
+    df = df.copy()
+    _attach_raw(df, df.to_dict("records"))
+    return _normalise(df)
 
 
 # ---------------------------------------------------------------------------
@@ -97,6 +103,8 @@ def load_logs_from_dataframe(df: pd.DataFrame) -> pd.DataFrame:
 
 def _load_csv(path: Path) -> pd.DataFrame:
     df = pd.read_csv(path, low_memory=False)
+    original = pd.read_csv(path, dtype=str, keep_default_na=False)
+    _attach_raw(df, original.to_dict("records"))
     df.columns = [c.strip().lower().replace(" ", "_") for c in df.columns]
     return df
 
@@ -124,8 +132,43 @@ def _load_json(path: Path) -> pd.DataFrame:
             logger.warning("Skipped %d unparseable JSON lines in %s", bad_lines, path)
 
     df = pd.DataFrame(records)
+    _attach_raw(df, records)
     df.columns = [c.strip().lower().replace(" ", "_") for c in df.columns]
     return df
+
+
+def _attach_raw(df: pd.DataFrame, records: list) -> None:
+    """
+    Store each original record as JSON in raw_line, keeping any value the
+    input already provides. This is the record's content, not its exact bytes.
+    """
+    if not records:
+        return
+    raw = pd.Series(
+        [json.dumps(r, ensure_ascii=False, default=str) for r in records], index=df.index
+    )
+    existing = [c for c in df.columns if str(c).strip().lower().replace(" ", "_") == "raw_line"]
+    if existing:
+        given = df[existing[0]]
+        df[existing[0]] = given.where(given.notna() & (given.astype(str) != ""), raw)
+    else:
+        df["raw_line"] = raw
+
+
+def _syslog_timestamp(text: str):
+    """
+    Classic syslog omits the year. Assume the most recent year that does not
+    put the event in the future. Unrecognised text is returned unchanged.
+    """
+    latest = datetime.now() + timedelta(days=1)
+    for year in range(latest.year, latest.year - 9, -1):   # 9 covers Feb 29
+        try:
+            parsed = datetime.strptime(f"{year} {text}", "%Y %b %d %H:%M:%S")
+        except ValueError:
+            continue
+        if parsed <= latest:
+            return parsed
+    return text
 
 
 def _load_syslog(path: Path) -> pd.DataFrame:
@@ -143,7 +186,7 @@ def _load_syslog(path: Path) -> pd.DataFrame:
             m = pattern.match(line.strip())
             if m:
                 records.append({
-                    "timestamp":        m.group("ts"),
+                    "timestamp":        _syslog_timestamp(m.group("ts")),
                     "source_ip":        m.group("host"),
                     "destination_ip":   "",
                     "user":             "",
@@ -175,7 +218,7 @@ def _normalise(df: pd.DataFrame) -> pd.DataFrame:
         "bytes": "bytes_transferred", "size": "bytes_transferred",
         "geo": "country", "location": "country",
     }
-    df = df.rename(columns={k: v for k, v in aliases.items() if k in df.columns})
+    df = _merge_columns(df, aliases)
 
     # ── Ensure all canonical columns exist ───────────────────────────────────
     numeric_columns = {"bytes_transferred", "port"}
@@ -184,10 +227,11 @@ def _normalise(df: pd.DataFrame) -> pd.DataFrame:
             df[col] = 0 if col in numeric_columns else None
 
     # ── Type coercion ────────────────────────────────────────────────────────
-    df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+    df["timestamp"] = _parse_timestamps(df["timestamp"])
     df["bytes_transferred"] = pd.to_numeric(df["bytes_transferred"], errors="coerce").fillna(0).astype(int)
     df["port"] = pd.to_numeric(df["port"], errors="coerce").fillna(0).astype(int)
-    df["event_id"] = df["event_id"].astype(str).str.strip()
+    # A numeric column with gaps reads as float: "1102.0" must still equal "1102"
+    df["event_id"] = df["event_id"].astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
 
     # Normalise severity to known labels (robust to missing/non-string values)
     df["severity"] = df["severity"].astype(str).str.strip().str.title()
@@ -197,10 +241,6 @@ def _normalise(df: pd.DataFrame) -> pd.DataFrame:
 
     df["asset_type"] = df["asset_type"].fillna("Unknown")
 
-    # ── Preserve raw line ────────────────────────────────────────────────────
-    if "raw_line" not in df.columns:
-        df["raw_line"] = df.apply(lambda r: r.to_json(), axis=1)
-
     # ── Log-type classification ──────────────────────────────────────────────
     df["log_type"] = df.apply(_classify_log_type, axis=1)
 
@@ -209,8 +249,55 @@ def _normalise(df: pd.DataFrame) -> pd.DataFrame:
     df = df.dropna(subset=["timestamp"])
     if len(df) < before:
         logger.warning("Dropped %d rows with unparseable timestamps.", before - len(df))
+    if df.empty:
+        raise LogInputError(
+            "No usable records: no row had a readable timestamp. "
+            "Check the timestamp column."
+        )
 
     return df.reset_index(drop=True)
+
+
+def _merge_columns(df: pd.DataFrame, aliases: dict) -> pd.DataFrame:
+    """
+    Rename alias columns to canonical names. Where several columns map to one
+    name, the canonical column wins and the others only fill its blanks.
+    """
+    merged = {}
+    order = sorted(range(df.shape[1]), key=lambda i: df.columns[i] in aliases)
+    for i in order:
+        name = aliases.get(df.columns[i], df.columns[i])
+        column = df.iloc[:, i]
+        if name in merged:
+            blank = merged[name].isna() | (merged[name].astype(str).str.strip() == "")
+            merged[name] = merged[name].astype(object).where(~blank, column)
+        else:
+            merged[name] = column
+    return pd.DataFrame(merged, index=df.index)
+
+
+def _parse_timestamps(values: pd.Series) -> pd.Series:
+    """
+    Parse as one format first; retry only the rows that failed one at a time,
+    so mixed-format files do not lose events. Timezones are dropped keeping
+    the wall-clock time, which is what off-hours detection reads.
+    """
+    def naive(value):
+        ts = pd.to_datetime(value, errors="coerce")
+        return ts.tz_localize(None) if pd.notna(ts) and ts.tzinfo else ts
+
+    try:
+        parsed = pd.to_datetime(values, errors="coerce")
+    except (ValueError, TypeError):      # e.g. mixed UTC offsets
+        parsed = values.map(naive)
+    else:
+        if getattr(parsed.dtype, "tz", None) is not None:
+            parsed = parsed.dt.tz_localize(None)
+        failed = parsed.isna() & values.notna()
+        if failed.any():
+            parsed = parsed.astype(object)
+            parsed.loc[failed] = values[failed].map(naive)
+    return pd.to_datetime(parsed, errors="coerce")
 
 
 def _classify_log_type(row: pd.Series) -> str:

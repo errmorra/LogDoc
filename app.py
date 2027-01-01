@@ -5,16 +5,14 @@ Run with:
     streamlit run app.py
 """
 
-import html
-import io
 import sys
 import os
 import logging
+import uuid
 import warnings
 from pathlib import Path
 
 import pandas as pd
-import numpy as np
 import streamlit as st
 import plotly.express as px
 import plotly.graph_objects as go
@@ -27,7 +25,11 @@ warnings.filterwarnings("ignore")
 _project_root = Path(__file__).resolve().parent
 sys.path.insert(0, str(_project_root))
 os.chdir(_project_root)
+from src.ingestion import LogInputError
 from src.pipeline import run_pipeline
+from src.security import (
+    ALLOWED_SUFFIXES, MAX_UPLOAD_MB, UploadError, export_csv, safe_html, temporary_upload,
+)
 
 # ---------------------------------------------------------------------------
 # Page config
@@ -158,9 +160,7 @@ PLOTLY_TEMPLATE = dict(
     )
 )
 
-def _esc(value) -> str:
-    """Escape log-derived values before embedding them in raw HTML."""
-    return html.escape(str(value))
+_esc = safe_html  # escape log-derived values before embedding them in raw HTML
 
 def _badge(label: str) -> str:
     # Restrict to known labels so log data can't inject markup or CSS classes
@@ -211,7 +211,10 @@ with st.sidebar:
 
     uploaded = None
     if mode == "Upload log file":
-        uploaded = st.file_uploader("Upload CSV / JSON / syslog", type=["csv","json","log","txt"])
+        uploaded = st.file_uploader(
+            f"Upload CSV / JSON / syslog (max {MAX_UPLOAD_MB} MB)",
+            type=[s.lstrip(".") for s in ALLOWED_SUFFIXES],
+        )
 
     st.markdown("---")
     st.markdown("### Pipeline Options")
@@ -219,6 +222,14 @@ with st.sidebar:
     top_n_alerts = st.slider("Top alerts to analyse", 3, 20, 10)
     llm_backend  = st.selectbox("AI backend", ["auto", "rule_based", "anthropic", "ollama"])
     use_live_api = st.checkbox("Use live threat intel APIs", value=False)
+    if llm_backend != "rule_based":
+        st.warning(
+            "In auto/LLM mode, log contents (users, IPs, actions) may be sent to the "
+            "configured LLM provider: Anthropic if an API key is present, or the "
+            "Ollama host. Choose rule_based to keep them local."
+        )
+    if use_live_api:
+        st.caption("Live lookups send public source IPs to AbuseIPDB / VirusTotal.")
 
     run_btn = st.button("▶  Run Triage Pipeline", use_container_width=True)
 
@@ -244,27 +255,30 @@ if run_btn:
         st.error("Please upload a log file first.")
     else:
         with st.spinner("Running triage pipeline…"):
-            if mode == "Use sample data":
-                source = Path("data/sample_logs.csv")
-            else:
-                # Save upload to a temp path
-                suffix = Path(uploaded.name).suffix
-                tmp    = Path(f"/tmp/triage_upload{suffix}")
-                tmp.write_bytes(uploaded.read())
-                source = tmp
-
+            # Never leave a previous run's results on screen after a failure
+            st.session_state["results"] = None
+            options = dict(
+                n_clusters=n_clusters,
+                top_n_alerts=top_n_alerts,
+                llm_backend=llm_backend,
+                use_live_api=use_live_api,
+            )
             try:
-                results = run_pipeline(
-                    source,
-                    n_clusters=n_clusters,
-                    top_n_alerts=top_n_alerts,
-                    llm_backend=llm_backend,
-                    use_live_api=use_live_api,
-                )
+                if mode == "Use sample data":
+                    results = run_pipeline(Path("data/sample_logs.csv"), **options)
+                else:
+                    with temporary_upload(uploaded.name, uploaded.getvalue()) as path:
+                        results = run_pipeline(path, **options)
                 st.session_state["results"] = results
-            except Exception as exc:
-                st.error(f"Pipeline error: {exc}")
-                st.exception(exc)
+            except (UploadError, LogInputError) as exc:
+                st.error(str(exc))
+            except Exception:
+                ref = uuid.uuid4().hex[:8]
+                logging.getLogger(__name__).exception("Pipeline failed (ref %s)", ref)
+                st.error(
+                    "The pipeline could not process this input. Check that the file "
+                    f"matches its extension. Reference: {ref}"
+                )
 
 # ----- Render results -------------------------------------------------------
 results = st.session_state.get("results")
@@ -445,7 +459,7 @@ with tab4:
     display_cols = [
         "timestamp", "source_ip", "user", "action", "asset_type",
         "country", "severity", "composite_risk_score", "risk_label",
-        "threat_score", "zscore_ip_frequency", "cluster_name",
+        "threat_score", "threat_status", "zscore_ip_frequency", "cluster_name",
     ]
     display_cols = [c for c in display_cols if c in df.columns]
 
@@ -465,7 +479,7 @@ with tab4:
     )
 
     # Export button
-    csv_bytes = filtered.to_csv(index=False).encode()
+    csv_bytes = export_csv(filtered)
     st.download_button(
         "⬇ Download full dataset (CSV)",
         data=csv_bytes,
