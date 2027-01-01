@@ -16,7 +16,6 @@ Feature vector per log row:
 """
 
 import logging
-from typing import Optional
 
 import numpy as np
 import pandas as pd
@@ -93,9 +92,9 @@ def get_cluster_report(df: pd.DataFrame) -> pd.DataFrame:
             "count":           len(grp),
             "avg_risk_score":  round(grp["composite_risk_score"].mean(), 1),
             "max_risk_score":  round(grp["composite_risk_score"].max(), 1),
-            "top_action":      grp["action"].mode().iloc[0] if len(grp) else "-",
-            "top_asset":       grp["asset_type"].mode().iloc[0] if len(grp) else "-",
-            "top_country":     grp["country"].mode().iloc[0] if len(grp) else "-",
+            "top_action":      _top(grp["action"]),
+            "top_asset":       _top(grp["asset_type"]),
+            "top_country":     _top(grp["country"]),
             "summary":         grp["cluster_summary"].iloc[0],
         })
 
@@ -109,6 +108,12 @@ def get_cluster_report(df: pd.DataFrame) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 # Private helpers
 # ---------------------------------------------------------------------------
+
+def _top(column: pd.Series):
+    """Most common value, or "-" when the column is entirely empty."""
+    mode = column.mode()
+    return mode.iloc[0] if len(mode) else "-"
+
 
 def _build_feature_matrix(df: pd.DataFrame) -> np.ndarray:
     feature_df = pd.DataFrame()
@@ -169,8 +174,8 @@ def _build_cluster_summaries(df: pd.DataFrame) -> dict:
         name       = grp["cluster_name"].iloc[0]
         count      = len(grp)
         avg_score  = round(grp["composite_risk_score"].mean(), 1)
-        top_action = grp["action"].mode().iloc[0] if count else "-"
-        top_ip     = grp["source_ip"].mode().iloc[0] if count else "-"
+        top_action = _top(grp["action"])
+        top_ip     = _top(grp["source_ip"])
         summaries[cid] = (
             f"{name}: {count} events, avg risk {avg_score}/100. "
             f"Dominant action: '{top_action}'. Lead IP: {top_ip}."

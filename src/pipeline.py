@@ -8,8 +8,9 @@ into a single callable that returns a fully-analysed DataFrame.
 import logging
 import time
 from pathlib import Path
-from typing import Union, Optional
+from typing import Union
 
+import dotenv
 import pandas as pd
 
 from .ingestion   import load_logs, load_logs_from_dataframe
@@ -47,6 +48,9 @@ def run_pipeline(
         cluster_report  : cluster summary DataFrame
         stats           : pipeline run statistics
     """
+    # Existing environment variables take precedence over .env
+    dotenv.load_dotenv(dotenv.find_dotenv(usecwd=True))
+
     t0 = time.perf_counter()
     steps = {}
 
